@@ -9,7 +9,7 @@ from collections.abc import Coroutine
 from datetime import datetime, timezone
 from typing import Any
 
-from dotenv import load_dotenv
+from dotenv import find_dotenv, load_dotenv
 from telethon import TelegramClient
 
 from tgx.client import (
@@ -446,7 +446,9 @@ def run_async_with_shutdown(coro: Coroutine[Any, Any, int]) -> int:
 def main() -> int:
     """Main entry point."""
     # Load .env file if present (before accessing any config)
-    load_dotenv()
+    # usecwd=True so a globally-installed tgx picks up .env from the user's
+    # current directory, not from the package install location.
+    load_dotenv(find_dotenv(usecwd=True))
 
     parser = create_parser()
     args = parser.parse_args()
