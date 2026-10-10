@@ -2,6 +2,7 @@
 
 import json
 import logging
+import os
 import time
 from datetime import datetime, timezone
 from functools import lru_cache
@@ -86,16 +87,42 @@ def get_datetime_from_row(row) -> datetime | None:
     return epoch_ms_to_datetime(date_ms)
 
 
-def format_txt_line(row) -> str:
+def get_media_ref(row, base_dir: Path | None = None) -> str | None:
+    """Get the path of a message's downloaded media file, if it exists.
+
+    Args:
+        row: Database row with media_path field
+        base_dir: Directory of the export file; paths inside it are made relative
+
+    Returns:
+        Path relative to base_dir when the file is inside it, otherwise absolute.
+        None if no media was downloaded (or the file is gone).
+    """
+    media_path = row["media_path"]
+    if not media_path or not os.path.exists(media_path):
+        return None
+
+    if base_dir is not None:
+        try:
+            return str(Path(media_path).relative_to(base_dir))
+        except ValueError:
+            pass
+
+    return str(media_path)
+
+
+def format_txt_line(row, base_dir: Path | None = None) -> str:
     """Format a database row as a TXT line.
 
     Uses reply_sender_name from the row (via LEFT JOIN in the query).
 
     Format: "[msg_id] YYYY-MM-DD HH:MM:SS | sender | text"
     With reply: "[msg_id] YYYY-MM-DD HH:MM:SS | sender | [reply to #123 @name] text"
+    With downloaded media: "[msg_id] YYYY-MM-DD HH:MM:SS | sender | [photo: path] text"
 
     Args:
         row: Database row with date_utc_ms and reply_sender_name fields
+        base_dir: Directory of the export file (for relative media paths)
 
     Returns:
         Formatted line
@@ -126,6 +153,13 @@ def format_txt_line(row) -> str:
         else:
             text = "[empty]"
 
+    # Downloaded media: show the file path (captions are kept after it)
+    media_ref = get_media_ref(row, base_dir)
+    if media_ref:
+        media_tag = f"[{row['media_type'] or 'media'}: {media_ref}]"
+        caption = flatten_text(row["text"])
+        text = f"{media_tag} {caption}" if caption else media_tag
+
     # Handle reply (use reply_sender_name from JOIN)
     reply_to_msg_id = row["reply_to_msg_id"]
     if reply_to_msg_id:
@@ -142,7 +176,8 @@ def format_txt_line(row) -> str:
 def format_jsonl_line(
     row,
     include_raw: bool = False,
-    raw_as_string: bool = False
+    raw_as_string: bool = False,
+    base_dir: Path | None = None,
 ) -> str:
     """Format a database row as a JSONL line.
 
@@ -150,6 +185,7 @@ def format_jsonl_line(
         row: Database row (sqlite3.Row) with date_utc_ms field
         include_raw: Whether to include raw_data field
         raw_as_string: If True, emit raw_data as string; otherwise parse to object
+        base_dir: Directory of the export file (for relative media paths)
 
     Returns:
         JSON string
@@ -169,6 +205,7 @@ def format_jsonl_line(
         "reply_to_msg_id": row["reply_to_msg_id"],
         "has_media": bool(row["has_media"]),
         "media_type": row["media_type"],
+        "media_path": get_media_ref(row, base_dir),
     }
 
     if include_raw:
@@ -223,6 +260,7 @@ def export_txt(
         Number of messages exported
     """
     output_path = Path(output_path)
+    base_dir = output_path.resolve().parent
     count = 0
 
     # Stream export with LEFT JOIN for reply sender
@@ -235,7 +273,7 @@ def export_txt(
             start_date=start_date,
             end_date=end_date,
         ):
-            line = format_txt_line(row)
+            line = format_txt_line(row, base_dir)
             f.write(line + "\n")
             count += 1
 
@@ -272,6 +310,7 @@ def export_jsonl(
         Number of messages exported
     """
     output_path = Path(output_path)
+    base_dir = output_path.resolve().parent
     count = 0
 
     with open(output_path, "w", encoding="utf-8") as f:
@@ -283,7 +322,9 @@ def export_jsonl(
             start_date=start_date,
             end_date=end_date,
         ):
-            line = format_jsonl_line(row, include_raw=include_raw, raw_as_string=raw_as_string)
+            line = format_jsonl_line(
+                row, include_raw=include_raw, raw_as_string=raw_as_string, base_dir=base_dir
+            )
             f.write(line + "\n")
             count += 1
 

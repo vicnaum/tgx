@@ -8,6 +8,9 @@ fcm
 *.sqlite-wal
 *.sqlite-shm
 
+# Downloaded media
+media/
+
 # Export output files
 out.txt
 out.jsonl

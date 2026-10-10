@@ -348,3 +348,67 @@ class TestExportFilterValidation:
         output_path = tmp_path / "export.jsonl"
         count = export_jsonl(db, 123, output_path, since_id=5)
         assert count == 4  # Messages 6, 7, 8, 9
+
+
+class TestMediaExport:
+    """Test downloaded media paths in exports."""
+
+    def _insert_photo(self, db, msg_id, text, media_path):
+        db.insert_message(
+            msg_id=msg_id,
+            peer_id=123,
+            date=datetime(2025, 1, 1, 12, 0, msg_id, tzinfo=timezone.utc),
+            sender_id=456,
+            sender_name="Alice",
+            text=text,
+            reply_to_msg_id=None,
+            has_media=True,
+            media_type="photo",
+            raw_data=None,
+        )
+        if media_path:
+            db.set_media_path(123, msg_id, str(media_path))
+
+    def test_media_path_in_exports(self, db, tmp_path):
+        """Downloaded media shows as a path relative to the export file."""
+        db.update_peer(123, "test", "Test Peer", "channel")
+        media_file = tmp_path / "media" / "123" / "1.jpg"
+        media_file.parent.mkdir(parents=True)
+        media_file.write_bytes(b"jpg")
+
+        self._insert_photo(db, 1, "", media_file)
+        self._insert_photo(db, 2, "look at this", media_file)
+        self._insert_photo(db, 3, "", None)
+        self._insert_photo(db, 4, "", tmp_path / "media" / "123" / "gone.jpg")
+        db.commit()
+
+        txt_path = tmp_path / "out.txt"
+        jsonl_path = tmp_path / "out.jsonl"
+        export_txt(db, 123, txt_path)
+        export_jsonl(db, 123, jsonl_path)
+
+        lines = txt_path.read_text().splitlines()
+        assert lines[0].endswith("| Alice | [photo: media/123/1.jpg]")
+        assert lines[1].endswith("| Alice | [photo: media/123/1.jpg] look at this")
+        assert lines[2].endswith("| Alice | [photo]")
+        assert lines[3].endswith("| Alice | [photo]")
+
+        records = [json.loads(line) for line in jsonl_path.read_text().splitlines()]
+        assert [r["media_path"] for r in records] == [
+            "media/123/1.jpg", "media/123/1.jpg", None, None
+        ]
+
+    def test_media_path_absolute_outside_export_dir(self, db, tmp_path):
+        """Media outside the export file's directory keeps its absolute path."""
+        db.update_peer(123, "test", "Test Peer", "channel")
+        media_file = tmp_path / "media" / "1.jpg"
+        media_file.parent.mkdir()
+        media_file.write_bytes(b"jpg")
+        self._insert_photo(db, 1, "", media_file)
+        db.commit()
+
+        out_dir = tmp_path / "exports"
+        out_dir.mkdir()
+        export_txt(db, 123, out_dir / "out.txt")
+
+        assert (out_dir / "out.txt").read_text().strip().endswith(f"[photo: {media_file}]")

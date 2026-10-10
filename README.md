@@ -10,6 +10,7 @@ A CLI tool to archive and export Telegram chat history from channels and groups 
 - **Local SQLite database** - messages cached locally, no re-fetching
 - **Export formats**: TXT (with message IDs and reply threading) and JSONL
 - **Date/ID range filtering** - export specific time periods or message ranges
+- **Media download** - optionally fetch photos (or other media) and reference the files in exports
 - **Rate limit handling** - automatic sleep on FloodWait errors
 - **Graceful shutdown** - Ctrl+C saves state safely
 
@@ -71,6 +72,7 @@ export TGX_API_HASH=abcdef1234567890abcdef1234567890
 ```bash
 TGX_SESSION=./my_session.session  # Custom session file path
 TGX_DB=./my_data.sqlite           # Custom database path
+TGX_MEDIA_DIR=./media             # Downloaded media (default: "media" next to the database)
 ```
 
 ## Usage
@@ -137,6 +139,32 @@ uv run python -m tgx.main export --peer @channelname --since-id 5000 --until-id 
 uv run python -m tgx.main export --peer @channelname --last 100 --jsonl out.jsonl --include-raw
 ```
 
+### Download media
+
+Media is not downloaded by default. Add `--media` to an export to also download the
+photos of the exported messages and reference the files in the output:
+
+```bash
+# Export with photos
+uv run python -m tgx.main export --peer @channelname --start "2025-01-01" --txt out.txt --media
+
+# Other media types (photo, video, voice, audio, sticker, gif, document, or all)
+uv run python -m tgx.main export --peer @channelname --last 500 --txt out.txt --media photo,document --media-max-mb 20
+```
+
+Or download media for messages that are already in the local DB, without syncing or exporting:
+
+```bash
+uv run python -m tgx.main media --peer @channelname                     # all photos
+uv run python -m tgx.main media --peer @channelname --start "2025-01-01" --types photo,video
+```
+
+- Files are saved as `<media dir>/<peer_id>/<msg_id>.<ext>`. The media dir is `--media-dir`,
+  else `$TGX_MEDIA_DIR`, else `media/` next to the database.
+- Downloads are resumable: files that already exist are skipped, so re-running only fetches what's new.
+- The file path is stored in the DB, so later exports include it even without `--media`.
+- Link previews are not media: a message that only has a link preview is typed `web_page` and is not downloaded.
+
 ### Sync only (without export)
 
 ```bash
@@ -161,14 +189,18 @@ One message per line, optimized for AI/LLM consumption:
 - Timestamps are in local timezone
 - Newlines in messages are flattened to spaces
 - Media messages show `[media_type]`
+- Downloaded media shows the file path, followed by the caption if any: `[photo: media/-1001234567890/12347.jpg] caption`.
+  The path is relative to the export file when the media dir is inside the export file's directory, otherwise absolute.
 
 ### JSONL Format
 
 One JSON object per line:
 
 ```json
-{"id": 12345, "peer_id": -1001234567890, "date": "2025-01-15T09:30:45+00:00", "date_utc_ms": 1736934645000, "sender_id": 111, "sender_name": "Alice", "text": "Hello", "reply_to_msg_id": null, "has_media": false, "media_type": null}
+{"id": 12345, "peer_id": -1001234567890, "date": "2025-01-15T09:30:45+00:00", "date_utc_ms": 1736934645000, "sender_id": 111, "sender_name": "Alice", "text": "Hello", "reply_to_msg_id": null, "has_media": false, "media_type": null, "media_path": null}
 ```
+
+`media_path` is the downloaded file (same path rules as TXT), or `null` if the media was not downloaded.
 
 With `--include-raw`, the `raw_data` field contains the full Telethon message object (parsed JSON, not a string). Use `--raw-as-string` to emit it as a JSON string instead.
 
@@ -275,7 +307,7 @@ Typical compression: **55-60% token reduction**
 ## Limitations (MVP)
 
 - **No forum topics/threads** - Only main chat history
-- **No media downloads** - Only `has_media` flag and `media_type` stored
+- **Media is opt-in** - Only `has_media` flag and `media_type` are stored unless you use `--media` / `tgx media`
 - **No reactions** - Not captured
 - **No edit history** - Only original message stored (append-only)
 - **No deletions** - Deleted messages remain in local DB
@@ -284,6 +316,7 @@ Typical compression: **55-60% token reduction**
 
 - `tgx.session` - Telegram session (encrypted credentials)
 - `tgx.sqlite` - Local message database (WAL mode)
+- `media/` - Downloaded media files (only if you use `--media` / `tgx media`)
 
 ## Troubleshooting
 

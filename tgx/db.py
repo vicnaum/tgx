@@ -48,7 +48,7 @@ class Database:
     """SQLite database wrapper for message storage."""
 
     # Current schema version - equals the highest implemented migration number
-    SCHEMA_VERSION = 1
+    SCHEMA_VERSION = 2
 
     def __init__(self, db_path: str | None = None):
         """Initialize database connection.
@@ -119,6 +119,7 @@ class Database:
                 has_media INTEGER DEFAULT 0,
                 media_type TEXT,
                 raw_data TEXT,
+                media_path TEXT,
                 PRIMARY KEY (id, peer_id),
                 FOREIGN KEY (peer_id) REFERENCES peers(id)
             );
@@ -175,12 +176,24 @@ class Database:
             self._set_schema_version(1)
             current_version = 1
 
+        # Migration 2: Add media_path column to messages (downloaded media file path)
+        if current_version < 2:
+            cursor = self.conn.execute("PRAGMA table_info(messages)")
+            columns = [row[1] for row in cursor.fetchall()]
+
+            if "media_path" not in columns:
+                self.conn.execute("ALTER TABLE messages ADD COLUMN media_path TEXT")
+                self.conn.commit()
+
+            self._set_schema_version(2)
+            current_version = 2
+
         # Future migrations go here:
-        # if current_version < 2:
+        # if current_version < 3:
         #     self.conn.execute("ALTER TABLE messages ADD COLUMN new_field TEXT")
         #     self.conn.commit()
-        #     self._set_schema_version(2)
-        #     current_version = 2
+        #     self._set_schema_version(3)
+        #     current_version = 3
         #
         # Note: Only bump SCHEMA_VERSION when adding a new migration.
         # The version should equal the highest implemented migration number.
@@ -715,6 +728,105 @@ class Database:
             """
             cursor = self.conn.execute(query, params)
             yield from cursor
+
+    # -------------------------------------------------------------------------
+    # Media
+    # -------------------------------------------------------------------------
+
+    def get_media_messages(
+        self,
+        peer_id: int,
+        media_types: list[str],
+        last_n: int | None = None,
+        since_id: int | None = None,
+        until_id: int | None = None,
+        start_date: datetime | None = None,
+        end_date: datetime | None = None,
+    ) -> list[sqlite3.Row]:
+        """Get messages with media of the given types (same filters as export).
+
+        Args:
+            peer_id: Peer ID to query
+            media_types: Media types to include ('photo', 'video', ...)
+            last_n: Only look at the last N messages (mutually exclusive with other filters)
+            since_id: Minimum message ID (exclusive)
+            until_id: Maximum message ID (exclusive)
+            start_date: Start datetime (inclusive, UTC)
+            end_date: End datetime (inclusive, UTC)
+
+        Returns:
+            Rows with id, media_type and media_path, in chronological order
+
+        Raises:
+            ValueError: If last_n is combined with other filters
+        """
+        self._validate_export_filters(last_n, since_id, until_id, start_date, end_date)
+
+        if not media_types:
+            return []
+
+        params: list = [peer_id]
+        if last_n is not None:
+            source = """(
+                SELECT * FROM messages WHERE peer_id = ?
+                ORDER BY date_utc_ms DESC, id DESC LIMIT ?
+            )"""
+            params.append(last_n)
+            conditions = []
+        else:
+            source = "messages"
+            conditions = ["peer_id = ?"]
+
+            if since_id is not None:
+                conditions.append("id > ?")
+                params.append(since_id)
+
+            if until_id is not None:
+                conditions.append("id < ?")
+                params.append(until_id)
+
+            if start_date is not None:
+                conditions.append("date_utc_ms >= ?")
+                params.append(datetime_to_epoch_ms(start_date))
+
+            if end_date is not None:
+                conditions.append("date_utc_ms <= ?")
+                params.append(datetime_to_epoch_ms(end_date))
+
+        conditions.append("has_media = 1")
+        conditions.append(f"media_type IN ({', '.join('?' * len(media_types))})")
+        params.extend(media_types)
+
+        query = f"""
+            SELECT id, media_type, media_path FROM {source}
+            WHERE {' AND '.join(conditions)}
+            ORDER BY date_utc_ms ASC, id ASC
+        """
+        return self.conn.execute(query, params).fetchall()
+
+    def set_media_path(self, peer_id: int, msg_id: int, media_path: str) -> None:
+        """Record the downloaded media file path for a message.
+
+        Args:
+            peer_id: Peer ID
+            msg_id: Message ID
+            media_path: Absolute path of the downloaded file
+        """
+        self.conn.execute("""
+            UPDATE messages SET media_path = ? WHERE peer_id = ? AND id = ?
+        """, (media_path, peer_id, msg_id))
+
+    def set_media_type(self, peer_id: int, msg_id: int, media_type: str | None) -> None:
+        """Correct the stored media type of a message.
+
+        Args:
+            peer_id: Peer ID
+            msg_id: Message ID
+            media_type: Actual media type (None = no media)
+        """
+        self.conn.execute("""
+            UPDATE messages SET media_type = ?, has_media = ? WHERE peer_id = ? AND id = ?
+        """, (media_type, 1 if media_type else 0, peer_id, msg_id))
 
     # -------------------------------------------------------------------------
     # Sync Range Management

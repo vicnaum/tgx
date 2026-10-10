@@ -22,6 +22,7 @@ from tgx.client import (
 )
 from tgx.db import Database
 from tgx.exporter import export_messages
+from tgx.media import DOWNLOADABLE_TYPES, download_media, get_media_dir, parse_media_types
 from tgx.sync import sync_peer
 from tgx.utils import get_display_name, get_peer_id, normalize_peer_input
 
@@ -206,6 +207,23 @@ async def run_with_graceful_shutdown(
         return 130
     finally:
         await _cleanup_resources()
+
+
+def _add_media_options(parser: argparse.ArgumentParser) -> None:
+    """Add media download options shared by the export and media commands."""
+    parser.add_argument(
+        "--media-dir",
+        type=str,
+        default=None,
+        help="Directory for downloaded media "
+             "(default: $TGX_MEDIA_DIR, or 'media' next to the database)",
+    )
+    parser.add_argument(
+        "--media-max-mb",
+        type=float,
+        default=None,
+        help="Skip media files larger than this many MB (default: no limit)",
+    )
 
 
 def create_parser() -> argparse.ArgumentParser:
@@ -393,6 +411,74 @@ def create_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Don't store raw JSON for new messages during sync (reduces DB size)",
     )
+    export_parser.add_argument(
+        "--media",
+        type=str,
+        nargs="?",
+        const="photo",
+        default=None,
+        metavar="TYPES",
+        help="Also download media of the exported messages and put file paths in the export. "
+             f"TYPES is comma-separated: {', '.join(DOWNLOADABLE_TYPES)} or all (default: photo)",
+    )
+    _add_media_options(export_parser)
+
+    # media command
+    media_parser = subparsers.add_parser(
+        "media",
+        help="Download media for messages already in the local database",
+    )
+    media_parser.add_argument(
+        "--peer",
+        type=str,
+        required=True,
+        help="Peer identifier (@username, t.me link, or peer ID)",
+    )
+    media_parser.add_argument(
+        "--types",
+        type=str,
+        default="photo",
+        help=f"Comma-separated media types: {', '.join(DOWNLOADABLE_TYPES)} or all "
+             "(default: photo)",
+    )
+    media_parser.add_argument(
+        "--last",
+        type=int,
+        default=None,
+        help="Only look at the last N messages",
+    )
+    media_parser.add_argument(
+        "--start",
+        type=str,
+        default=None,
+        help="Start date (YYYY-MM-DD or YYYY-MM-DD HH:MM:SS)",
+    )
+    media_parser.add_argument(
+        "--end",
+        type=str,
+        default=None,
+        help="End date (YYYY-MM-DD or YYYY-MM-DD HH:MM:SS)",
+    )
+    media_parser.add_argument(
+        "--tz",
+        type=str,
+        default=None,
+        help="Timezone for date parsing (e.g., 'America/New_York', 'UTC'). "
+             "Defaults to system local timezone.",
+    )
+    media_parser.add_argument(
+        "--since-id",
+        type=int,
+        default=None,
+        help="Only messages with ID > this value",
+    )
+    media_parser.add_argument(
+        "--until-id",
+        type=int,
+        default=None,
+        help="Only messages with ID < this value",
+    )
+    _add_media_options(media_parser)
 
     return parser
 
@@ -518,6 +604,23 @@ def main() -> int:
                 raw_as_string=args.raw_as_string,
                 tz_name=args.tz,
                 store_raw=not args.no_store_raw,
+                media=args.media,
+                media_dir=args.media_dir,
+                media_max_mb=args.media_max_mb,
+            ))
+
+        if args.command == "media":
+            return run_async_with_shutdown(run_media(
+                peer_input=args.peer,
+                media=args.types,
+                last_n=args.last,
+                start_date=args.start,
+                end_date=args.end,
+                since_id=args.since_id,
+                until_id=args.until_id,
+                tz_name=args.tz,
+                media_dir=args.media_dir,
+                media_max_mb=args.media_max_mb,
             ))
 
     except ConfigurationError as e:
@@ -945,8 +1048,11 @@ async def run_export(
     raw_as_string: bool = False,
     tz_name: str | None = None,
     store_raw: bool = True,
+    media: str | None = None,
+    media_dir: str | None = None,
+    media_max_mb: float | None = None,
 ) -> int:
-    """Run export command (sync first, then export).
+    """Run export command (sync first, optionally download media, then export).
 
     Returns:
         Exit code
@@ -966,6 +1072,12 @@ async def run_export(
     try:
         start_dt = parse_local_datetime(start_date, is_end=False, tz_name=tz_name)
         end_dt = parse_local_datetime(end_date, is_end=True, tz_name=tz_name)
+    except ValueError as e:
+        logger.error(f"{e}")
+        return 1
+
+    try:
+        media_types = parse_media_types(media) if media is not None else None
     except ValueError as e:
         logger.error(f"{e}")
         return 1
@@ -1051,7 +1163,30 @@ async def run_export(
             logger.info("Shutdown requested, skipping export")
             return 130
 
-        # Step 3: Export from DB
+        # Step 3: Download media for the messages being exported
+        if media_types:
+            logger.info("--- Downloading media ---")
+            await download_media(
+                client=client,
+                db=db,
+                entity=entity,
+                peer_id=peer_id,
+                media_types=media_types,
+                media_dir=get_media_dir(media_dir),
+                last_n=last_n,
+                since_id=since_id,
+                until_id=until_id,
+                start_date=start_dt,
+                end_date=end_dt,
+                max_bytes=_mb_to_bytes(media_max_mb),
+                shutdown_event=_shutdown_event,
+            )
+
+            if _shutdown_event and _shutdown_event.is_set():
+                logger.info("Shutdown requested, skipping export")
+                return 130
+
+        # Step 4: Export from DB
         logger.info("--- Exporting ---")
         results = export_messages(
             db=db,
@@ -1073,6 +1208,98 @@ async def run_export(
 
         logger.info("Export complete!")
         return 0
+
+    except asyncio.CancelledError:
+        # Re-raise to let the shutdown handler deal with it
+        raise
+    except ValueError as e:
+        logger.error(f"{e}")
+        return 1
+    # Note: Cleanup is handled by run_with_graceful_shutdown
+
+
+def _mb_to_bytes(megabytes: float | None) -> int | None:
+    """Convert a size limit in MB to bytes (None = no limit)."""
+    return int(megabytes * 1024 * 1024) if megabytes is not None else None
+
+
+async def run_media(
+    peer_input: str,
+    media: str,
+    last_n: int | None,
+    start_date: str | None,
+    end_date: str | None,
+    since_id: int | None,
+    until_id: int | None,
+    tz_name: str | None = None,
+    media_dir: str | None = None,
+    media_max_mb: float | None = None,
+) -> int:
+    """Run media command (download media for messages already in the DB, no sync).
+
+    Returns:
+        Exit code
+    """
+    global _current_db, _current_client, _shutdown_event
+
+    try:
+        media_types = parse_media_types(media)
+        start_dt = parse_local_datetime(start_date, is_end=False, tz_name=tz_name)
+        end_dt = parse_local_datetime(end_date, is_end=True, tz_name=tz_name)
+    except ValueError as e:
+        logger.error(f"{e}")
+        return 1
+
+    client = create_client()
+    db = Database()
+    _current_db = db
+    _current_client = client
+
+    try:
+        await ensure_authorized(client)
+
+        # Check for early shutdown
+        if _shutdown_event and _shutdown_event.is_set():
+            logger.info("Shutdown requested before download started")
+            return 130
+
+        # Normalize peer input (handle t.me links, etc.)
+        normalized_peer = normalize_peer_input(peer_input)
+
+        logger.info(f"Resolving peer: {peer_input}...")
+        try:
+            input_entity = await client.get_input_entity(normalized_peer)
+            entity = await client.get_entity(input_entity)
+        except ValueError:
+            logger.error(f"Could not find entity '{peer_input}'")
+            return 1
+
+        peer_id = get_peer_id(entity)
+        logger.info(f"Resolved: {get_display_name(entity)} (peer_id: {peer_id})")
+
+        if db.count_messages(peer_id) == 0:
+            logger.error("No messages for this peer in the local DB. Run 'tgx sync' first.")
+            return 1
+
+        stats = await download_media(
+            client=client,
+            db=db,
+            entity=entity,
+            peer_id=peer_id,
+            media_types=media_types,
+            media_dir=get_media_dir(media_dir),
+            last_n=last_n,
+            since_id=since_id,
+            until_id=until_id,
+            start_date=start_dt,
+            end_date=end_dt,
+            max_bytes=_mb_to_bytes(media_max_mb),
+            shutdown_event=_shutdown_event,
+        )
+
+        if _shutdown_event and _shutdown_event.is_set():
+            return 130
+        return 1 if stats["failed"] else 0
 
     except asyncio.CancelledError:
         # Re-raise to let the shutdown handler deal with it

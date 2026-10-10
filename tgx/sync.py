@@ -6,7 +6,7 @@ from datetime import datetime
 
 from telethon import TelegramClient
 from telethon.errors import ChannelPrivateError, FloodWaitError, RPCError
-from telethon.tl.types import Channel, Chat, User
+from telethon.tl.types import Channel, Chat, MessageMediaWebPage, User
 
 from tgx.db import Database, datetime_to_epoch_ms
 from tgx.utils import get_display_name, get_peer_id
@@ -68,6 +68,11 @@ def get_media_type(msg) -> str | None:
     """
     if not msg.media:
         return None
+
+    # Link previews first: msg.photo/msg.video/etc. also return the preview's
+    # photo or document, which would misclassify a plain link as media
+    if isinstance(msg.media, MessageMediaWebPage):
+        return "web_page"
 
     if msg.photo:
         return "photo"
