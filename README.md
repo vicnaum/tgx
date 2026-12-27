@@ -1,4 +1,4 @@
-# tgx - Personal Telegram Exporter
+# tgx - Telegram for AI agents
 
 A CLI tool to archive and export Telegram chat history from channels and groups you are a member of.
 
@@ -19,8 +19,10 @@ A CLI tool to archive and export Telegram chat history from channels and groups 
 Requires Python 3.10+.
 
 ```bash
+git clone https://github.com/vicnaum/tgx.git
+cd tgx
+
 # Using uv (recommended)
-cd telegramFetcher
 uv sync
 
 # Or using pip
